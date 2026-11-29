@@ -155,3 +155,36 @@
                (try (result (layout/-key-page-blobs backing nil {:sync? sync? :limit limit}) sync?)
                     (catch Exception e (:type (ex-data e))))))
         (is (= [1000 1000] @requests) "an invalid limit sends no request")))))
+
+(deftest results-are-reported-under-the-requested-key
+  ;; storage/store-key cannot parse every key a caller may pass (an underscore
+  ;; in the key reads as a nested store-id); the result maps back through the
+  ;; request instead, so no requested key is lost or renamed.
+  (doseq [sync? [true false]]
+    (let [ok "legacy_part.ksv"
+          denied "other_part.ksv"
+          backing (s3/->S3Bucket (client (fn [_ ^DeleteObjectsRequest req]
+                                           (let [requested (map #(.key %) (.objects (.delete req)))
+                                                 bad (naming/->key "tenant" denied)]
+                                             (response (remove #{bad} requested) {bad "AccessDenied"}))))
+                                 "bucket" "tenant" (atom {}))
+          r (result (layout/-batch-delete-blobs backing [ok denied ok] {:sync? sync?}) sync?)]
+      (is (= #{ok} (:deleted r)))
+      (is (= #{denied} (set (keys (:failed r))))))))
+
+(deftest a-failed-batch-keeps-the-etags-of-batches-never-sent
+  (doseq [sync? [true false]]
+    (let [keys (mapv (fn [_] (str (random-uuid) ".ksv")) (range 1001))
+          objects (mapv #(naming/->key "tenant" %) keys)
+          calls (atom 0)
+          etags (atom (zipmap objects (repeat :etag)))
+          backing (s3/->S3Bucket (client (fn [& _]
+                                           (swap! calls inc)
+                                           (throw (ex-info "Transport" {:type :test/transport}))))
+                                 "bucket" "tenant" etags)
+          e (try (result (layout/-batch-delete-blobs backing keys {:sync? sync?}) sync?)
+                 (catch Exception e e))]
+      (is (= :test/transport (:type (ex-data e))) "a transport error throws")
+      (is (= 1 @calls) "no further batch is sent")
+      (is (= #{(peek objects)} (set (clojure.core/keys @etags)))
+          "only the sent batch's ETags are discarded"))))

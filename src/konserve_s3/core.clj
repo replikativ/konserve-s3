@@ -898,19 +898,27 @@
                  (let [retries (:delete-retries env 2)
                        _ (when-not (and (integer? retries) (<= 0 retries 10))
                            (throw (ex-info "Delete retries must be between zero and ten." {:type :konserve.s3/invalid-delete-retries})))
-                       objects (mapv #(->key store-id %) (distinct store-keys))]
-                   (try
-                     (let [result (reduce (fn [acc batch]
-                                            (let [r (delete-page! client bucket batch retries)]
-                                              {:deleted (into (:deleted acc) (:deleted r))
-                                               :failed (merge (:failed acc) (:failed r))}))
-                                          {:deleted #{} :failed {}} (partition-all deletion-batch-size objects))]
-                       {:deleted (into #{} (map #(store-key store-id %)) (:deleted result))
-                        :failed (into {} (map (fn [[key e]] [(store-key store-id key) e])) (:failed result))})
-                     (finally
-                       ;; A transport error may have applied a delete. Cached
-                       ;; ETags for every attempted object must be discarded.
-                       (when etag-cache (swap! etag-cache #(apply dissoc % objects)))))))))
+                       ;; Object key -> the store key it was requested as. The
+                       ;; result is mapped back through the REQUEST, not by
+                       ;; parsing response keys, so every requested key is
+                       ;; reported under the name the caller used.
+                       store-keys (vec (distinct store-keys))
+                       objects (mapv #(->key store-id %) store-keys)
+                       requested (zipmap objects store-keys)
+                       ->store-key (fn [object] (get requested object))]
+                   (reduce (fn [acc batch]
+                             (let [r (try
+                                       (delete-page! client bucket batch retries)
+                                       (finally
+                                         ;; A transport error may have applied a
+                                         ;; delete. Cached ETags of every object
+                                         ;; this batch sent must be discarded;
+                                         ;; batches never sent keep theirs.
+                                         (when etag-cache (swap! etag-cache #(apply dissoc % batch)))))]
+                               {:deleted (into (:deleted acc) (map ->store-key) (:deleted r))
+                                :failed (into (:failed acc) (map (fn [[object e]] [(->store-key object) e])) (:failed r))}))
+                           {:deleted #{} :failed {}}
+                           (partition-all deletion-batch-size objects))))))
 
   layout/PKeyPageBackingStore
   (-key-page-blobs [{:keys [client bucket store-id]} cursor env]

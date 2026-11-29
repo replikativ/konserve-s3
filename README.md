@@ -290,7 +290,8 @@ DeleteObjects response; an absent object counts as deleted. Per-object failures
 such as `AccessDenied` are reported to the caller (`k/batch-dissoc` throws
 `:konserve/batch-delete-incomplete` naming them). Only transient per-object
 errors (`InternalError`, `ServiceUnavailable`, `SlowDown`, `RequestTimeout`) are
-retried, `:delete-retries` times (default 2, range 0–10). A transport error
+retried, twice; a direct `k/batch-dissoc` call can set `:delete-retries`
+(0–10), which `gc/sweep!` does not forward. A transport error
 throws; its outcome is unknown, so cached ETags of every attempted object are
 discarded either way. Batch deletion does not make multi-key writes atomic and
 does not coordinate a collector with writers.
