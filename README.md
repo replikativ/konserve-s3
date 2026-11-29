@@ -271,6 +271,33 @@ integration test bakes the same config in at build time via `goog-define`
 (override with `:closure-defines`). Both default to the docker-compose MinIO at
 `localhost:9000`.
 
+## Garbage collection requests
+
+The JVM backend implements konserve's optional paginated key enumeration and
+non-atomic batch deletion (konserve 0.9.407+, `konserve.gc/sweep!`). A sweep
+reads one ListObjectsV2 page of at most `:page-size` objects (S3 caps a page at
+1000) at a time instead of listing the whole store, and deletes through
+[DeleteObjects](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html),
+up to 1000 objects a request, instead of one `DELETE` per key.
+
+Pages follow ListObjectsV2 continuation tokens and enumerate the same objects as
+`k/keys`; a page may be empty and still continue. A listing is not a snapshot.
+konserve reads each key's metadata for its logical `:last-write`; S3 object
+timestamps are not used.
+
+Every requested object is accounted for as deleted or failed from the
+DeleteObjects response; an absent object counts as deleted. Per-object failures
+such as `AccessDenied` are reported to the caller (`k/batch-dissoc` throws
+`:konserve/batch-delete-incomplete` naming them). Only transient per-object
+errors (`InternalError`, `ServiceUnavailable`, `SlowDown`, `RequestTimeout`) are
+retried, twice; a direct `k/batch-dissoc` call can set `:delete-retries`
+(0–10), which `gc/sweep!` does not forward. A transport error
+throws; its outcome is unknown, so cached ETags of every attempted object are
+discarded either way. Batch deletion does not make multi-key writes atomic and
+does not coordinate a collector with writers.
+
+ClojureScript keeps per-key deletion and the materialized listing.
+
 ## Authentication
 
 A [common approach](https://docs.aws.amazon.com/sdk-for-java/v1/developer-guide/credentials.html)

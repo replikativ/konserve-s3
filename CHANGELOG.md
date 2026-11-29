@@ -5,6 +5,13 @@ All notable, user-visible changes to konserve-s3 are documented here.
 ## Unreleased
 
 ### Added
+- **Paged GC sweeps and batch deletion (JVM).** With konserve 0.9.407,
+  `konserve.gc/sweep!` lists an S3 store one ListObjectsV2 page (`:page-size`,
+  at most 1000) at a time instead of all at once, and deletes through
+  DeleteObjects, up to 1000 objects a request, instead of one `DELETE` per key.
+  Every requested key is reported deleted or failed; absent keys count as
+  deleted, per-object failures are reported, only transient ones are retried.
+  Not atomic. ClojureScript keeps per-key deletion and the full listing.
 - **Read-miss-safe reads (single `GET`, no `HEAD`).** The S3 backing implements
   konserve's `PReadMissSafe` and its `-read-header` throws
   `store-key-not-found-ex` on an absent object. On a konserve that supports the
