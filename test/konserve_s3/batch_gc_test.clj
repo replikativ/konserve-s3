@@ -163,14 +163,23 @@
   (doseq [sync? [true false]]
     (let [ok "legacy_part.ksv"
           denied "other_part.ksv"
+          sent (atom [])
           backing (s3/->S3Bucket (client (fn [_ ^DeleteObjectsRequest req]
                                            (let [requested (map #(.key %) (.objects (.delete req)))
+                                                 _ (swap! sent into requested)
                                                  bad (naming/->key "tenant" denied)]
                                              (response (remove #{bad} requested) {bad "AccessDenied"}))))
                                  "bucket" "tenant" (atom {}))
           r (result (layout/-batch-delete-blobs backing [ok denied ok] {:sync? sync?}) sync?)]
       (is (= #{ok} (:deleted r)))
-      (is (= #{denied} (set (keys (:failed r))))))))
+      (is (= #{denied} (set (keys (:failed r)))))
+      (is (= 2 (count @sent)) "a duplicate key is sent once"))))
+
+(deftest pages-larger-than-the-limit-are-refused
+  (let [c (client (fn [& _] (page-response ["tenant_a.ksv" "tenant_b.ksv"] nil)))]
+    (is (= :konserve.s3/list-page-oversized
+           (try (s3/list-object-page c "bucket" "tenant_" nil 1)
+                (catch Exception e (:type (ex-data e))))))))
 
 (deftest a-failed-batch-keeps-the-etags-of-batches-never-sent
   (doseq [sync? [true false]]

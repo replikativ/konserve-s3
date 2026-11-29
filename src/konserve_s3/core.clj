@@ -454,6 +454,11 @@
     (when (and (.isTruncated rsp) (or (nil? next-cursor) (= cursor next-cursor)))
       (throw (ex-info "S3 returned a truncated page without progress."
                       {:type :konserve.s3/list-page-stalled})))
+    ;; An endpoint that ignores MaxKeys would overrun the page bound; cutting the
+    ;; page short would skip keys, so refuse it.
+    (when (> (count (.contents rsp)) (min 1000 limit))
+      (throw (ex-info "S3 returned more objects than the page limit."
+                      {:type :konserve.s3/list-page-oversized :limit limit})))
     {:keys (mapv (fn [^S3Object o] (.key o)) (.contents rsp)) :cursor next-cursor}))
 
 (defn list-objects
