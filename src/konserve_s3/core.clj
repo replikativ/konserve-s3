@@ -429,16 +429,27 @@
                 (if (not-found? e) false (throw e))))))
 
 (defn list-object-page
-  "Read one bounded ListObjectsV2 page. A nil returned cursor ends the scan.
-   Object timestamps are intentionally not used as Konserve write metadata."
+  "Read one bounded ListObjectsV2 page: at most `limit` keys (S3 caps a page at
+   1000), with `cursor` as the ContinuationToken. A nil returned cursor ends the
+   scan. Object timestamps are intentionally not used as Konserve write metadata."
   [^S3Client client bucket prefix cursor limit]
+  ;; MaxKeys 0 returns an empty, NON-truncated page: a zero limit would end a
+  ;; scan silently before its first key.
+  (when-not (pos-int? limit)
+    (throw (ex-info "A key page limit must be a positive integer."
+                    {:type :konserve.s3/invalid-page-limit :limit limit})))
   (let [req (cond-> (ListObjectsV2Request/builder)
               true (.bucket bucket)
               true (.maxKeys (int (min 1000 limit)))
               prefix (.prefix prefix)
               cursor (.continuationToken cursor))
         ^ListObjectsV2Request request (.build req)
-        ^ListObjectsV2Response rsp (timed-io :list (.listObjectsV2 client request))
+        ^ListObjectsV2Response rsp (let [t0 (System/nanoTime)
+                                         ^ListObjectsV2Response rsp (.listObjectsV2 client request)]
+                                     ;; objects scanned, as list-objects records them
+                                     (record-io! :list (- (System/nanoTime) t0)
+                                                 (count (.contents rsp)))
+                                     rsp)
         next-cursor (when (.isTruncated rsp) (.nextContinuationToken rsp))]
     (when (and (.isTruncated rsp) (or (nil? next-cursor) (= cursor next-cursor)))
       (throw (ex-info "S3 returned a truncated page without progress."

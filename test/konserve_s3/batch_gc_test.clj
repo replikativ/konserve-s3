@@ -135,3 +135,23 @@
     (is (= :konserve.s3/list-page-stalled
            (try (s3/list-object-page c "bucket" "tenant_" nil 1000)
                 (catch Exception e (:type (ex-data e))))))))
+
+(deftest page-limits-are-capped-validated-and-empty-scans-end
+  (doseq [sync? [true false]]
+    (let [requests (atom [])
+          c (client (fn [_ ^ListObjectsV2Request req]
+                      (swap! requests conj (.maxKeys req))
+                      (page-response [] nil)))
+          backing (s3/->S3Bucket c "bucket" "tenant" (atom {}))]
+      (is (= {:keys [] :cursor nil}
+             (result (layout/-key-page-blobs backing nil {:sync? sync? :limit 5000}) sync?))
+          "an empty store is one terminal page")
+      (is (= {:keys [] :cursor nil}
+             (result (layout/-key-page-blobs backing nil {:sync? sync?}) sync?))
+          "the default limit")
+      (is (= [1000 1000] @requests) "S3 serves at most 1000 keys a page")
+      (doseq [limit [0 -1 nil 1.5]]
+        (is (= :konserve.s3/invalid-page-limit
+               (try (result (layout/-key-page-blobs backing nil {:sync? sync? :limit limit}) sync?)
+                    (catch Exception e (:type (ex-data e))))))
+        (is (= [1000 1000] @requests) "an invalid limit sends no request")))))
