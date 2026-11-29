@@ -143,11 +143,13 @@
                   (s3/with-global-io-stats
                     (take! (gc/sweep! s live cutoff 4 {:sync? sync? :page-size 3}) sync?)))]
             (is (= dead deleted) "exactly the unreachable keys are reported")
-            (is (= live (set (k/keys s {:sync? true}))) "and exactly the reachable keys remain")
-            ;; 20 blobs + marker = 21 objects at 3 per page. Deleting keys of
-            ;; earlier pages must not make the continuation skip later ones.
-            (is (= 7 (get-in stats [:list :n] 0)) "seven bounded ListObjectsV2 pages")
-            (is (= 21 (get-in stats [:list :items] 0)))
+            (is (= live (into #{} (map :key) (k/keys s {:sync? true}))) "and exactly the reachable keys remain")
+            ;; 20 blobs + marker = 21 objects at 3 per page, each listed once:
+            ;; deleting keys of earlier pages must not make the continuation
+            ;; skip or repeat later ones. MinIO may mark the seventh, full page
+            ;; truncated and answer an eighth, empty terminal page.
+            (is (contains? #{7 8} (get-in stats [:list :n] 0)) "bounded ListObjectsV2 pages")
+            (is (= 21 (get-in stats [:list :items] 0)) "every object listed exactly once")
             (is (pos? (get-in stats [:delete-batch :n] 0)) "DeleteObjects did the deleting")
             (is (zero? (get-in stats [:delete :n] 0)) "no per-key DELETE"))
           (finally (drop-store spec s)))))))
