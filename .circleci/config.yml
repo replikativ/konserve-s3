@@ -10,7 +10,7 @@ jobs:
         auth:
           username: $GHCR_LOGIN
           password: $GHCR_PASSWORD
-      - image: minio/minio:latest
+      - image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
         auth:
           username: $DOCKER_LOGIN
           password: $DOCKER_PASSWORD
@@ -28,15 +28,12 @@ jobs:
               sleep 1
             done
       - run:
-          name: Create test bucket
-          command: |
-            curl -sSL https://dl.min.io/client/mc/release/linux-amd64/mc -o /tmp/mc
-            chmod +x /tmp/mc
-            /tmp/mc alias set local http://localhost:9000 minioadmin minioadmin
-            /tmp/mc mb local/konserve-test
-      - run:
           name: Install npm deps
           command: npm ci
+      - run:
+          # MinIO's `mc` is no longer downloadable (dl.min.io answers 410)
+          name: Create test bucket
+          command: node bin/create-test-bucket.cjs
       - run:
           name: Compile node-test bundle
           command: npx shadow-cljs compile node-test
@@ -111,7 +108,7 @@ jobs:
   unittest:
     docker:
       - image: clojure:temurin-21-tools-deps
-      - image: minio/minio:latest
+      - image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
         environment:
           MINIO_ROOT_USER: minioadmin
           MINIO_ROOT_PASSWORD: minioadmin
