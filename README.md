@@ -156,7 +156,23 @@ will otherwise create a bucket and all files created by konserve (with suffix
 `delete-store`, but the
 bucket needs to be separately deleted by `delete-bucket`. You can activate
 [Amazon X-Ray](https://aws.amazon.com/xray/) by setting `:x-ray?` to `true` in
-the S3 spec.
+the S3 spec. X-Ray is not a dependency of konserve-s3 (it brings AWS SDK v1
+onto the classpath); add `com.amazonaws/aws-xray-recorder-sdk-aws-sdk-v2` to
+your own dependencies to use it.
+
+### Checksums and S3-compatible endpoints
+
+AWS SDK 2.30 and later add a CRC checksum to every request that can carry one,
+sending uploads with `aws-chunked` encoding, and validate response checksums.
+Several S3-compatible services reject that encoding. konserve-s3 therefore sets
+both policies to `WHEN_REQUIRED`, which is how SDKs before 2.30 behaved: a
+checksum is sent only where the operation requires one (DeleteObjects). To opt
+back in, e.g. against AWS S3:
+
+```clojure
+{:request-checksum-calculation :when-supported
+ :response-checksum-validation :when-supported}
+```
 
 ## ClojureScript (browser + Node)
 
