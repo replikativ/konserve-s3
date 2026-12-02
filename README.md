@@ -174,6 +174,10 @@ back in, e.g. against AWS S3:
  :response-checksum-validation :when-supported}
 ```
 
+Where an operation requires a checksum, the SDK now sends a CRC32 instead of
+the `Content-MD5` header older SDKs sent. For an endpoint that insists on
+`Content-MD5` (for batch deletion), set `:legacy-md5? true`.
+
 ## ClojureScript (browser + Node)
 
 A parallel **ClojureScript** backend ships in the same repo

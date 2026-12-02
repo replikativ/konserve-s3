@@ -39,7 +39,9 @@ All notable, user-visible changes to konserve-s3 are documented here.
   Cloudflare R2, Exoscale SOS). konserve-s3 now sets the request and response
   checksum policies to `WHEN_REQUIRED`, the pre-2.30 behaviour.
   `:request-checksum-calculation` and `:response-checksum-validation`
-  (`:when-required` | `:when-supported`) opt back in.
+  (`:when-required` | `:when-supported`) opt back in. `:legacy-md5? true` sends `Content-MD5`
+  instead of a CRC32 where an operation requires a checksum (DeleteObjects), for
+  endpoints that insist on it.
 - **X-Ray is no longer a dependency.** `aws-xray-recorder-sdk-aws-sdk-v2` put AWS
   SDK v1, Jackson 2.12 and ion-java 1.0.2 on every consumer's classpath.
   `:x-ray? true` still works once you add that artifact yourself; without it the

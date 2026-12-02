@@ -29,7 +29,8 @@
            [software.amazon.awssdk.http AbortableInputStream SdkHttpRequest SdkHttpRequest$Builder]
            ;; AWS S3 API
            ;; https://sdk.amazonaws.com/java/api/latest/index.html?software/amazon/awssdk/services/s3/package-summary.html
-           [software.amazon.awssdk.services.s3 S3Client S3ClientBuilder S3Configuration S3Configuration$Builder]
+           [software.amazon.awssdk.services.s3 S3Client S3ClientBuilder S3Configuration S3Configuration$Builder
+            LegacyMd5Plugin]
            [software.amazon.awssdk.services.s3.model S3Object S3Request S3Exception
             CreateBucketRequest CreateBucketResponse
             DeleteBucketRequest DeleteBucketResponse
@@ -135,7 +136,9 @@
    `:request-checksum-calculation` and `:response-checksum-validation` to
    `:when-required`, the behaviour of SDKs before 2.30: a checksum only where
    the operation demands one (DeleteObjects). Set either to `:when-supported`
-   to opt back in, e.g. against AWS S3 itself.
+   to opt back in, e.g. against AWS S3 itself. Where an operation requires a
+   checksum the SDK sends a CRC32 rather than the `Content-MD5` older SDKs sent;
+   `:legacy-md5? true` restores `Content-MD5` for endpoints that require it.
 
    Written as a chain of re-hinted locals rather than `->`/`cond->` because
    every one of these builder methods is declared on a generic supertype and
@@ -146,7 +149,8 @@
    registered for reflection at build time."
   ^S3ClientBuilder [^S3ClientBuilder client
                     {:keys [region x-ray? access-key secret endpoint-override expect-continue?
-                            request-checksum-calculation response-checksum-validation]}]
+                            request-checksum-calculation response-checksum-validation
+                            legacy-md5?]}]
   (let [^ClientOverrideConfiguration$Builder ocb (ClientOverrideConfiguration/builder)
         ocb (if x-ray?
               (.addExecutionInterceptor ocb (tracing-interceptor))
@@ -169,6 +173,9 @@
                                  (checksum-policy response-checksum-validations
                                                   :response-checksum-validation
                                                   response-checksum-validation))
+        ^S3ClientBuilder client (if legacy-md5?
+                                  (.addPlugin client (LegacyMd5Plugin/create))
+                                  client)
         ^S3ClientBuilder client (if region
                                   (.region client ^Region (if (= region "auto")
                                                             (Region/of region)
@@ -225,7 +232,8 @@
   [opts]
   (select-keys opts [:region :x-ray? :access-key :secret
                      :endpoint-override :path-style-access? :expect-continue?
-                     :request-checksum-calculation :response-checksum-validation]))
+                     :request-checksum-calculation :response-checksum-validation
+                     :legacy-md5?]))
 
 (defn s3-client
   "Return a shared S3Client for the given connection config, constructing one
