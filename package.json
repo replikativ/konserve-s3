@@ -7,9 +7,10 @@
     "aws4fetch": "^1.0.20"
   },
   "devDependencies": {
+    "@replikativ/zstd": "^0.1.3",
     "karma": "^6.4.2",
-    "karma-chrome-launcher": "^2.2.0",
+    "karma-chrome-launcher": "^3.2.0",
     "karma-cljs-test": "^0.1.0",
-    "shadow-cljs": "3.4.11"
+    "shadow-cljs": "3.5.15"
   }
 }

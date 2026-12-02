@@ -21,6 +21,7 @@
            [software.amazon.awssdk.core.client.config ClientOverrideConfiguration
             ClientOverrideConfiguration$Builder]
            [software.amazon.awssdk.core.interceptor ExecutionInterceptor]
+           [software.amazon.awssdk.core.checksums RequestChecksumCalculation ResponseChecksumValidation]
            [software.amazon.awssdk.auth.credentials EnvironmentVariableCredentialsProvider AwsBasicCredentials StaticCredentialsProvider
             AwsCredentialsProvider]
            [software.amazon.awssdk.http.urlconnection UrlConnectionHttpClient]
@@ -28,7 +29,8 @@
            [software.amazon.awssdk.http AbortableInputStream SdkHttpRequest SdkHttpRequest$Builder]
            ;; AWS S3 API
            ;; https://sdk.amazonaws.com/java/api/latest/index.html?software/amazon/awssdk/services/s3/package-summary.html
-           [software.amazon.awssdk.services.s3 S3Client S3ClientBuilder S3Configuration S3Configuration$Builder]
+           [software.amazon.awssdk.services.s3 S3Client S3ClientBuilder S3Configuration S3Configuration$Builder
+            LegacyMd5Plugin]
            [software.amazon.awssdk.services.s3.model S3Object S3Request S3Exception
             CreateBucketRequest CreateBucketResponse
             DeleteBucketRequest DeleteBucketResponse
@@ -85,9 +87,10 @@
   build succeeded locally and failed in CI.
 
   Resolving it here instead means a consumer who never sets `:x-ray?` — every
-  native build we know of — can EXCLUDE the dependency outright and have
-  nothing to initialize. Those who do set it are unaffected: konserve-s3 still
-  depends on X-Ray, so the class is there."
+  native build we know of — has nothing to initialize. konserve-s3 no longer
+  depends on X-Ray (it pulled AWS SDK v1, an old Jackson and ion-java onto every
+  classpath); a consumer who sets `:x-ray?` adds
+  `com.amazonaws/aws-xray-recorder-sdk-aws-sdk-v2` themselves."
   (delay
    (try
      (.getDeclaredConstructor (Class/forName "com.amazonaws.xray.interceptors.TracingInterceptor")
@@ -101,12 +104,41 @@
     (.newInstance ctor (make-array Object 0))
     (throw (ex-info (str "konserve-s3: :x-ray? is set but "
                          "com.amazonaws.xray.interceptors.TracingInterceptor is not on the "
-                         "classpath. It is an ordinary dependency of konserve-s3, so this "
-                         "means it was excluded — add it back, or unset :x-ray?.")
+                         "classpath. konserve-s3 does not depend on X-Ray: add "
+                         "com.amazonaws/aws-xray-recorder-sdk-aws-sdk-v2 to your "
+                         "dependencies, or unset :x-ray?.")
                     {:type :konserve-s3/xray-unavailable}))))
+
+(def ^:private request-checksum-calculations
+  {:when-required  RequestChecksumCalculation/WHEN_REQUIRED
+   :when-supported RequestChecksumCalculation/WHEN_SUPPORTED})
+
+(def ^:private response-checksum-validations
+  {:when-required  ResponseChecksumValidation/WHEN_REQUIRED
+   :when-supported ResponseChecksumValidation/WHEN_SUPPORTED})
+
+(defn- checksum-policy
+  "The SDK enum for option `k`, `:when-required` when unset."
+  [table k v]
+  (or (get table (or v :when-required))
+      (throw (ex-info (str "konserve-s3: " k " must be :when-required or :when-supported, got "
+                           (pr-str v))
+                      {:type :konserve-s3/invalid-config :key k :value v}))))
 
 (defn common-client-config
   "Apply the shared client settings to an S3 client builder.
+
+   Checksums: since AWS SDK 2.30 the default (WHEN_SUPPORTED) adds a CRC
+   checksum to every request that can carry one, sending uploads as
+   `aws-chunked` with a trailing checksum, and validates response checksums.
+   Many S3-compatible endpoints reject that encoding (older MinIO, Ceph,
+   Cloudflare R2, Exoscale SOS among them). konserve-s3 defaults both
+   `:request-checksum-calculation` and `:response-checksum-validation` to
+   `:when-required`, the behaviour of SDKs before 2.30: a checksum only where
+   the operation demands one (DeleteObjects). Set either to `:when-supported`
+   to opt back in, e.g. against AWS S3 itself. Where an operation requires a
+   checksum the SDK sends a CRC32 rather than the `Content-MD5` older SDKs sent;
+   `:legacy-md5? true` restores `Content-MD5` for endpoints that require it.
 
    Written as a chain of re-hinted locals rather than `->`/`cond->` because
    every one of these builder methods is declared on a generic supertype and
@@ -116,7 +148,9 @@
    native-image is not merely slow but fails outright unless the method was
    registered for reflection at build time."
   ^S3ClientBuilder [^S3ClientBuilder client
-                    {:keys [region x-ray? access-key secret endpoint-override expect-continue?]}]
+                    {:keys [region x-ray? access-key secret endpoint-override expect-continue?
+                            request-checksum-calculation response-checksum-validation
+                            legacy-md5?]}]
   (let [^ClientOverrideConfiguration$Builder ocb (ClientOverrideConfiguration/builder)
         ocb (if x-ray?
               (.addExecutionInterceptor ocb (tracing-interceptor))
@@ -127,6 +161,21 @@
         ^S3ClientBuilder client (.overrideConfiguration
                                  client
                                  ^ClientOverrideConfiguration (.build ocb))
+        ^S3ClientBuilder client (.requestChecksumCalculation
+                                 client
+                                 ^RequestChecksumCalculation
+                                 (checksum-policy request-checksum-calculations
+                                                  :request-checksum-calculation
+                                                  request-checksum-calculation))
+        ^S3ClientBuilder client (.responseChecksumValidation
+                                 client
+                                 ^ResponseChecksumValidation
+                                 (checksum-policy response-checksum-validations
+                                                  :response-checksum-validation
+                                                  response-checksum-validation))
+        ^S3ClientBuilder client (if legacy-md5?
+                                  (.addPlugin client (LegacyMd5Plugin/create))
+                                  client)
         ^S3ClientBuilder client (if region
                                   (.region client ^Region (if (= region "auto")
                                                             (Region/of region)
@@ -182,7 +231,9 @@
    not store-scoped."
   [opts]
   (select-keys opts [:region :x-ray? :access-key :secret
-                     :endpoint-override :path-style-access? :expect-continue?]))
+                     :endpoint-override :path-style-access? :expect-continue?
+                     :request-checksum-calculation :response-checksum-validation
+                     :legacy-md5?]))
 
 (defn s3-client
   "Return a shared S3Client for the given connection config, constructing one

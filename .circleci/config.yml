@@ -123,7 +123,7 @@ jobs:
       - run:
           name: run tests against MinIO
           command: |
-            clojure -M:test -e "(require '[clojure.test :as t] 'konserve-s3.core-test 'konserve-s3.minio-test 'konserve-s3.batch-gc-test 'konserve-s3.minio-gc-test 'konserve-s3.io-executor-test)(let [{:keys [fail error]} (t/run-tests 'konserve-s3.core-test 'konserve-s3.minio-test 'konserve-s3.batch-gc-test 'konserve-s3.minio-gc-test 'konserve-s3.io-executor-test)](when (or (pos? fail) (pos? error)) (System/exit 1)))"
+            clojure -M:test -e "(require '[clojure.test :as t] 'konserve-s3.core-test 'konserve-s3.minio-test 'konserve-s3.batch-gc-test 'konserve-s3.minio-gc-test 'konserve-s3.io-executor-test 'konserve-s3.checksum-test)(let [{:keys [fail error]} (t/run-tests 'konserve-s3.core-test 'konserve-s3.minio-test 'konserve-s3.batch-gc-test 'konserve-s3.minio-gc-test 'konserve-s3.io-executor-test 'konserve-s3.checksum-test)](when (or (pos? fail) (pos? error)) (System/exit 1)))"
 
 workflows:
   build-test-and-deploy:

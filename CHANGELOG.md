@@ -33,6 +33,19 @@ All notable, user-visible changes to konserve-s3 are documented here.
   its store.
 
 ### Changed
+- **AWS SDK 2.29 → 2.59, with checksums only where required.** Since SDK 2.30
+  every request that can carry a checksum gets a CRC, and uploads go out as
+  `aws-chunked`, which many S3-compatible endpoints reject (older MinIO, Ceph,
+  Cloudflare R2, Exoscale SOS). konserve-s3 now sets the request and response
+  checksum policies to `WHEN_REQUIRED`, the pre-2.30 behaviour.
+  `:request-checksum-calculation` and `:response-checksum-validation`
+  (`:when-required` | `:when-supported`) opt back in. `:legacy-md5? true` sends `Content-MD5`
+  instead of a CRC32 where an operation requires a checksum (DeleteObjects), for
+  endpoints that insist on it.
+- **X-Ray is no longer a dependency.** `aws-xray-recorder-sdk-aws-sdk-v2` put AWS
+  SDK v1, Jackson 2.12 and ion-java 1.0.2 on every consumer's classpath.
+  `:x-ray? true` still works once you add that artifact yourself; without it the
+  store refuses to connect with `:konserve-s3/xray-unavailable`, as before.
 - **S3 is in-place only; `{:config {:in-place? false}}` is now ignored, with a
   warning.** Rename mode writes to `<store-key>.<uuid>.new` and then "moves" it
   over the target, which on S3 is `CopyObject` + `DeleteObject`: two extra requests
