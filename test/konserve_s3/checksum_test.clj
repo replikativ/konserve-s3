@@ -3,6 +3,7 @@
    interceptor records the request just before it would be sent and aborts it."
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [konserve.secret :as secret]
             [konserve-s3.core :as s3])
   (:import [software.amazon.awssdk.core.client.config ClientOverrideConfiguration]
            [software.amazon.awssdk.core.interceptor ExecutionInterceptor]
@@ -89,3 +90,12 @@
   (is (thrown-with-msg? clojure.lang.ExceptionInfo #":request-checksum-calculation"
                         (s3/common-client-config (S3Client/builder)
                                                  (assoc base-spec :request-checksum-calculation :always)))))
+
+(deftest session-token-credentials
+  (let [token "private-session-token"
+        spec (assoc base-spec :session-token (secret/ref (constantly token)))
+        plain (assoc spec :session-token token)]
+    (is (contains? (sent-headers spec :put) "x-amz-security-token"))
+    (is (not (str/includes? (pr-str (#'s3/client-key plain)) token)))
+    (is (not (identical? (s3/s3-client spec)
+                         (s3/s3-client (assoc spec :session-token (secret/secret "another-token"))))))))

@@ -4,6 +4,7 @@
    Run with: docker-compose up -d
    Then: clojure -X:test"
   (:require [clojure.test :refer [deftest testing is]]
+            [clojure.string :as str]
             [clojure.core.async :refer [<!!]]
             [konserve.compliance-test :refer [compliance-test
                                               conditional-write-compliance-test]]
@@ -12,6 +13,7 @@
             [konserve.impl.defaults :as defaults]
             [konserve.core :as k]
             [konserve.impl.storage-layout :as layout]
+            [konserve.secret :as secret]
             [konserve.store :as store])
   (:import [java.util UUID]
            [software.amazon.awssdk.services.s3.model DeletedObject DeleteObjectsResponse S3Error]))
@@ -51,6 +53,38 @@
       (compliance-test s)
       (<!! (store/release-store spec s {:sync? false}))
       (<!! (store/delete-store spec {:sync? false})))))
+
+(deftest minio-secret-credentials-test
+  (is (true? (store/-secret-aware? :s3)))
+  (let [opts {:sync? true}
+        plain (assoc minio-spec :backend :s3 :id (UUID/randomUUID))
+        wrap (fn [f] (-> plain (update :access-key f) (update :secret f)))
+        wrapped (wrap secret/secret)
+        referenced (wrap #(secret/ref (constantly %)))
+        wrong-secret "incorrect-s3-secret"
+        wrong (assoc wrapped :secret (secret/secret wrong-secret))
+        credential (:secret plain)]
+    (try
+      (doseq [spec [wrapped referenced plain]]
+        (let [s (store/create-store spec opts)]
+          (k/assoc s :value {:n 42} opts)
+          (let [connected (store/connect-store spec opts)]
+            (is (= {:n 42} (k/get connected :value nil opts)))
+            (is (not (str/includes? (pr-str connected) credential))))
+          (store/delete-store spec opts)))
+      (store/create-store wrapped opts)
+      (testing "a different secret cannot reuse an authenticated client"
+        (let [e (try (store/connect-store wrong opts) nil (catch Exception e e))]
+          (is (instance? Exception e))
+          (is (not (str/includes? (pr-str [(ex-message e) (ex-data e) e]) wrong-secret)))))
+      (testing "missing-store diagnostics omit the connection config"
+        (let [missing (assoc plain :id (UUID/randomUUID))
+              e (try (store/-connect-store missing opts) nil (catch Exception e e))]
+          (is (re-find #"does not exist" (or (ex-message e) "")))
+          (is (not (contains? (ex-data e) :config)))
+          (is (not (str/includes? (pr-str [(ex-message e) (ex-data e)]) credential)))))
+      (finally
+        (store/delete-store plain opts)))))
 
 (def round-trip-store-id #uuid "77777777-7777-7777-7777-777777777777")
 

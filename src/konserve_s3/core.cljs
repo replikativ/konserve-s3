@@ -14,6 +14,7 @@
             [konserve.impl.storage-layout :as storage-layout
              :refer [PBackingStore PBackingBlob PBackingLock PReadMissSafe
                      store-key-not-found-ex header-size]]
+            [konserve.secret :as secret]
             [konserve.store :as store]
             [konserve.compressor]
             [konserve.encryptor]
@@ -26,15 +27,27 @@
 
 ;; --- client / connection -----------------------------------------------------
 
+(defn- request-error [_]
+  ;; A signing or fetch error can include the value of a rejected header.
+  (throw (ex-info "S3 request could not be signed or sent."
+                  {:type :konserve-s3/request-failed})))
+
 (defn make-client
-  "Construct an aws4fetch AwsClient from a spec map. `:region` defaults to
+  "Return the fetch and sign methods of a private aws4fetch client. `:region` defaults to
    \"auto\" (correct for R2; pass the real region for Amazon S3)."
   [{:keys [access-key secret region session-token]}]
-  (AwsClient. #js {:accessKeyId     access-key
-                   :secretAccessKey secret
-                   :sessionToken    session-token
-                   :service         "s3"
-                   :region          (or region "auto")}))
+  (let [client (AwsClient. #js {:accessKeyId     (secret/reveal access-key)
+                                :secretAccessKey (secret/reveal secret)
+                                :sessionToken    (secret/reveal session-token)
+                                :service         "s3"
+                                :region          (or region "auto")
+                               ;; aws4fetch includes the secret in its signing cache key.
+                                :cache           #js {:get (fn [_] nil)
+                                                      :set (fn [_ _] nil)}})]
+    ;; AwsClient stores credentials in enumerable properties. Backings keep
+    ;; only these functions so printing or inspecting a store cannot show them.
+    #js {:fetch (fn [input init] (.catch (.fetch client input init) request-error))
+         :sign  (fn [input init] (.catch (.sign client input init) request-error))}))
 
 (defn- split-scheme
   "\"https://host\" -> [\"https://\" \"host\"]; defaults the scheme to https."
@@ -455,6 +468,29 @@
 ;; Backend: public API
 ;; =============================================================================
 
+(defn- connect-backing [backing s3-spec opts]
+  (let [complete-opts (merge {:sync? false} opts)
+        config        {:opts               complete-opts
+                       ;; In-place only: S3 has no atomic rename (a "move" is
+                       ;; CopyObject + DeleteObject), so rename mode costs two
+                       ;; extra requests per write and makes fencing impossible —
+                       ;; the If-Match token belongs to the target's key, not
+                       ;; the `.new` one. Mirrors core.clj's force-in-place!.
+                       :config             (let [c (merge {:sync-blob? true
+                                                           :in-place?  true
+                                                           :no-backup? true
+                                                           :lock-blob? true}
+                                                          (store/wrap-credentials (:config s3-spec)))]
+                                             (if (false? (:in-place? c))
+                                               (do (js/console.warn
+                                                    (str "konserve-s3 ignores {:in-place? false} for store "
+                                                         (:store-id backing) ": S3 has no atomic rename. Using in-place mode."))
+                                                   (assoc c :in-place? true))
+                                               c))
+                       :default-serializer :FressianSerializer
+                       :buffer-size        (* 1024 1024)}]
+    (connect-default-store backing config)))
+
 (defn connect-s3-store
   "Connect to (creating if absent) an S3-backed konserve store. Async only.
 
@@ -471,29 +507,8 @@
 
    Returns a channel yielding the store. Release is a no-op (stateless fetch)."
   [s3-spec & {:keys [opts]}]
-  (let [complete-opts (merge {:sync? false} opts)
-        store-id      (str (:id s3-spec))
-        backing       (->S3BackingStore (connect s3-spec) store-id (atom {}))
-        config        {:opts               complete-opts
-                       ;; In-place only: S3 has no atomic rename (a "move" is
-                       ;; CopyObject + DeleteObject), so rename mode costs two
-                       ;; extra requests per write and makes fencing impossible —
-                       ;; the If-Match token belongs to the target's key, not
-                       ;; the `.new` one. Mirrors core.clj's force-in-place!.
-                       :config             (let [c (merge {:sync-blob? true
-                                                           :in-place?  true
-                                                           :no-backup? true
-                                                           :lock-blob? true}
-                                                          (:config s3-spec))]
-                                             (if (false? (:in-place? c))
-                                               (do (js/console.warn
-                                                    (str "konserve-s3 ignores {:in-place? false} for store "
-                                                         store-id ": S3 has no atomic rename. Using in-place mode."))
-                                                   (assoc c :in-place? true))
-                                               c))
-                       :default-serializer :FressianSerializer
-                       :buffer-size        (* 1024 1024)}]
-    (connect-default-store backing config)))
+  (connect-backing (->S3BackingStore (connect s3-spec) (str (:id s3-spec)) (atom {}))
+                   s3-spec opts))
 
 (defn delete-s3-store
   "Delete all konserve objects for a store (and its registry entry). Does not
@@ -522,6 +537,8 @@
 ;; Multimethod registration for konserve.store dispatch
 ;; =============================================================================
 
+(defmethod store/-secret-aware? :s3 [_] true)
+
 (defmethod store/-connect-store :s3
   [{:keys [bucket id] :as config} opts]
   (assert (false? (:sync? opts)) "S3 store connections must be async (set :sync? to false)")
@@ -532,7 +549,7 @@
      (when-not exists
        (throw (ex-info (str "S3 store does not exist: " bucket "/" store-id)
                        {:bucket bucket :store-id store-id})))
-     (<?- (connect-s3-store config :opts opts)))))
+     (<?- (connect-backing backing config opts)))))
 
 (defmethod store/-create-store :s3
   [{:keys [bucket id] :as config} opts]
@@ -544,16 +561,17 @@
      (when exists
        (throw (ex-info (str "S3 store already exists: " bucket "/" store-id)
                        {:bucket bucket :store-id store-id})))
-     (<?- (connect-s3-store config :opts opts)))))
+     (<?- (connect-backing backing config opts)))))
 
 (defmethod store/-store-exists? :s3
   [config opts]
   (assert (false? (:sync? opts)) "S3 store existence checks must be async (set :sync? to false)")
-  (storage-layout/-store-exists? (->S3BackingStore (connect config) (str (:id config)) (atom {})) opts))
+  (go-try-
+   (<?- (storage-layout/-store-exists? (->S3BackingStore (connect config) (str (:id config)) (atom {})) opts))))
 
 (defmethod store/-delete-store :s3
   [config opts]
-  (delete-s3-store config :opts opts))
+  (go-try- (<?- (delete-s3-store config :opts opts))))
 
 (defmethod store/-release-store :s3
   [_config _store _opts]
