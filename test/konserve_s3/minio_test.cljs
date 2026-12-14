@@ -21,8 +21,10 @@
    aborted/parallel runs cannot collide. Node-only (reads process.env); the
    shadow browser/karma builds exclude it (see shadow-cljs.edn)."
   (:require [clojure.core.async :refer [go <!] :include-macros true]
+            [clojure.string :as str]
             [cljs.test :refer [deftest is testing async]]
             [konserve.core :as k]
+            [konserve.secret :as secret]
             [konserve.store :as store]
             [konserve.impl.storage-layout :as storage-layout]
             [konserve.impl.defaults :as defaults]
@@ -47,6 +49,58 @@
   (assoc (base-spec) :id (random-uuid)))
 
 (def ^:private opts {:sync? false})
+
+(deftest ^:slow secret-credentials-test
+  (is (true? (store/-secret-aware? :s3)))
+  (async done
+         (let [plain (spec)
+               wrap (fn [f] (-> plain (update :access-key f) (update :secret f)))
+               wrapped (wrap secret/secret)
+               referenced (wrap #(secret/ref (constantly %)))
+               credential (:secret plain)
+               wrong-secret "incorrect-s3-secret"]
+           (go
+             (try
+               (doseq [s [wrapped referenced plain]]
+                 (let [st (<! (store/create-store s opts))]
+                   (<! (k/assoc st :value {:n 42} opts))
+                   (let [connected (<! (store/connect-store s opts))]
+                     (is (= {:n 42} (<! (k/get connected :value nil opts))))
+                     (is (not (str/includes? (pr-str connected) credential)))
+                     (is (not (str/includes? (js/JSON.stringify (get-in connected [:backing :conn :client]))
+                                             credential))))
+                   (<! (store/delete-store s opts))))
+               (<! (store/create-store wrapped opts))
+               (testing "a different secret fails authentication"
+                 (let [e (<! (store/connect-store (assoc wrapped :secret (secret/secret wrong-secret)) opts))]
+                   (is (instance? js/Error e))
+                   (is (not (str/includes? (pr-str [(ex-message e) (ex-data e) e]) wrong-secret)))))
+               (testing "a rejected security header stays out of diagnostics"
+                 (let [token "invalid\ns3-token"
+                       e (<! (store/connect-store (assoc wrapped :session-token (secret/secret token)) opts))]
+                   (is (instance? js/Error e))
+                   (is (not (str/includes? (pr-str [(ex-message e) (ex-data e) e]) "s3-token")))))
+               (testing "missing-store diagnostics omit the connection config"
+                 (let [e (<! (store/-connect-store (spec) opts))]
+                   (is (re-find #"does not exist" (or (ex-message e) "")))
+                   (is (not (contains? (ex-data e) :config)))
+                   (is (not (str/includes? (pr-str [(ex-message e) (ex-data e)]) credential)))))
+               (catch :default e
+                 (is false (ex-message e)))
+               (finally
+                 (<! (store/delete-store plain opts))
+                 (done)))))))
+
+(deftest session-token-credentials
+  (async done
+         (let [token "session-token"
+               conn (s3/connect (assoc (spec) :session-token (secret/ref (constantly token))))]
+           (-> (.sign (:client conn) (s3/bucket-url conn))
+               (.then (fn [req]
+                        (is (= token (.get (.-headers req) "x-amz-security-token")))
+                        (is (not (str/includes? (js/JSON.stringify (:client conn)) token)))))
+               (.catch (fn [e] (is false (ex-message e))))
+               (.finally done)))))
 
 (deftest ^:slow store-lifecycle-test
   (testing "store-exists? tracks create/delete and create refuses to clobber"
