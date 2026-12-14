@@ -99,3 +99,14 @@
     (is (not (str/includes? (pr-str (#'s3/client-key plain)) token)))
     (is (not (identical? (s3/s3-client spec)
                          (s3/s3-client (assoc spec :session-token (secret/secret "another-token"))))))))
+
+(deftest references-refresh-without-replacing-the-client
+  (let [token (atom "first")
+        ref (secret/from-fn #(deref token))
+        spec (assoc base-spec :session-token ref)
+        client (s3/s3-client spec)
+        provider (.credentialsProvider (.serviceClientConfiguration ^S3Client client))]
+    (is (= "first" (.sessionToken (.resolveCredentials provider))))
+    (reset! token "second")
+    (is (identical? client (s3/s3-client spec)))
+    (is (= "second" (.sessionToken (.resolveCredentials provider))))))

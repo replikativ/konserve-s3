@@ -7,9 +7,9 @@ All notable, user-visible changes to konserve-s3 are documented here.
 ### Added
 - **Secret-wrapped S3 credentials on the JVM and in ClojureScript.**
   `:access-key`, `:secret`, and `:session-token` accept `konserve.secret/secret`,
-  `konserve.secret/ref`, and plain strings. Credentials are revealed when the
-  client is built and kept out of store diagnostics and plaintext cache keys.
-  Requires konserve with `konserve.secret` (replikativ/konserve#216).
+  `konserve.secret/ref`, and plain strings with Konserve 0.9.417.
+  JVM clients resolve references when the AWS SDK requests credentials.
+  ClojureScript resolves them when the client is built.
 - **Paged GC sweeps and batch deletion (JVM).** With konserve 0.9.407,
   `konserve.gc/sweep!` lists an S3 store one ListObjectsV2 page (`:page-size`,
   at most 1000) at a time instead of all at once, and deletes through

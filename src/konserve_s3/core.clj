@@ -127,6 +127,24 @@
                            (pr-str v))
                       {:type :konserve-s3/invalid-config :key k :value v}))))
 
+(defn- aws-credentials [access-key secret session-token]
+  (let [access-key (secret/reveal access-key)
+        secret (secret/reveal secret)
+        session-token (secret/reveal session-token)]
+    (try
+      (if session-token
+        (AwsSessionCredentials/create access-key secret session-token)
+        (AwsBasicCredentials/create access-key secret))
+      (catch RuntimeException _
+        (throw (ex-info "Invalid S3 credentials." {:type :konserve-s3/invalid-credentials}))))))
+
+(defn- credentials-provider ^AwsCredentialsProvider [access-key secret session-token]
+  ;; Keep the shared client across rotations, without caching each new token.
+  (if (some secret/ref? [access-key secret session-token])
+    (reify AwsCredentialsProvider
+      (resolveCredentials [_] (aws-credentials access-key secret session-token)))
+    (StaticCredentialsProvider/create (aws-credentials access-key secret session-token))))
+
 (defn common-client-config
   "Apply the shared client settings to an S3 client builder.
 
@@ -183,23 +201,8 @@
                                                             (Region/of region)
                                                             (regions region)))
                                   client)
-        ;; StaticCredentialsProvider implements both AwsCredentialsProvider and
-        ;; IdentityProvider, and there is an overload for each, so the argument
-        ;; needs naming too.
         ^S3ClientBuilder client (if access-key
-                                  (let [access-key (secret/reveal access-key)
-                                        secret (secret/reveal secret)
-                                        session-token (secret/reveal session-token)
-                                        credentials (try
-                                                      (if session-token
-                                                        (AwsSessionCredentials/create access-key secret session-token)
-                                                        (AwsBasicCredentials/create access-key secret))
-                                                      (catch RuntimeException _
-                                                        (throw (ex-info "Invalid S3 credentials."
-                                                                        {:type :konserve-s3/invalid-credentials}))))]
-                                    (.credentialsProvider
-                                     client
-                                     ^AwsCredentialsProvider (StaticCredentialsProvider/create credentials)))
+                                  (.credentialsProvider client (credentials-provider access-key secret session-token))
                                   client)
         ^S3ClientBuilder client (if endpoint-override
                                   (.endpointOverride
@@ -242,7 +245,7 @@
    not store-scoped."
   [opts]
   ;; Secret equality distinguishes literals without putting a string or its
-  ;; hash in the key. References are keyed by their source and resolved on build.
+  ;; hash in the key. References are keyed by their source and resolved by the SDK.
   (reduce (fn [k credential]
             (if (string? (get k credential))
               (update k credential secret/secret)
@@ -256,7 +259,7 @@
 (defn s3-client
   "Return a shared S3Client for the given connection config, constructing one
    on first use and caching it per connection settings and credentials. Safe
-   to call from many threads and stores. References resolve once per client. Call
+   to call from many threads and stores. References resolve when the SDK requests credentials. Call
    `shutdown-clients!` to close the cached clients (e.g. on process exit)."
   [opts]
   (let [key (client-key opts)
@@ -953,22 +956,24 @@
     (if (:sync? env) nil (go-try- nil)))
   (-delete-store [_ env]
     (async+sync (:sync? env) io-sync-translation
-                (io-try- (when (bucket-exists? client bucket)
-                           (log/info :konserve.s3/delete-store "Deleting all konserve files. Use konserve-s3.core/delete-bucket to delete the bucket.")
-                           ;; Prefixed: S3 returns this store's objects (plus a
-                           ;; nested store-id's, which store-file? rejects —
-                           ;; deleting those is data loss).
-                           (doseq [keys (->> (list-objects client bucket (store-prefix store-id))
-                                             (filter #(store-file? store-id %))
-                                             (partition deletion-batch-size deletion-batch-size []))]
-                             (log/trace :konserve.s3/deleting-keys {:keys keys})
-                             (delete-keys client bucket keys))
-                           ;; The marker object is included in the deletion
-                           ;; filter above (it ends with .konserve-metadata),
-                           ;; so removing it de-registers the store.
-                           ;; The client is shared across stores (see
-                           ;; s3-client) — do NOT close it here.
-                           nil))))
+                (io-try-
+                 (store-request
+                  (when (bucket-exists? client bucket)
+                    (log/info :konserve.s3/delete-store "Deleting all konserve files. Use konserve-s3.core/delete-bucket to delete the bucket.")
+                    ;; Prefixed: S3 returns this store's objects (plus a
+                    ;; nested store-id's, which store-file? rejects —
+                    ;; deleting those is data loss).
+                    (doseq [keys (->> (list-objects client bucket (store-prefix store-id))
+                                      (filter #(store-file? store-id %))
+                                      (partition deletion-batch-size deletion-batch-size []))]
+                      (log/trace :konserve.s3/deleting-keys {:keys keys})
+                      (delete-keys client bucket keys))
+                    ;; The marker object is included in the deletion
+                    ;; filter above (it ends with .konserve-metadata),
+                    ;; so removing it de-registers the store.
+                    ;; The client is shared across stores (see
+                    ;; s3-client) — do NOT close it here.
+                    nil)))))
   (-keys [_ env]
     (async+sync (:sync? env) io-sync-translation
                 (io-try-
