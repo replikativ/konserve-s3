@@ -136,7 +136,7 @@ revision it read:
 
 **What is not**
 
-- `dissoc` cannot be fenced; konserve refuses `:expected-revision` on it.
+- `dissoc` can be fenced on Amazon S3 only, unless you say otherwise; see below.
 - A key written by a konserve older than revisions carries none, and a fenced
   write to it is refused (`:konserve/revision-unavailable`). One unconditional
   write gives it a revision.
@@ -146,6 +146,23 @@ revision it read:
   store always runs in-place, where a `PUT` already replaces the object
   atomically.
 - Unfenced writes are last-writer-wins, as on every konserve backend.
+
+**Conditional deletes**
+
+`k/dissoc` with `:expected-revision` is a `DELETE` with `If-Match`, and
+`konserve.gc/sweep!` uses it to keep a key that is written again after the sweep
+listed it. `k/conditional-dissoc?` tells whether a store does this.
+
+Amazon S3 evaluates `If-Match` on a `DELETE`. Other services may ignore it and
+delete the object whatever its ETag: MinIO does, and Cloudflare R2 does not list
+the header as supported. konserve-s3 therefore offers conditional deletes only
+when the endpoint is an `amazonaws.com` host or the default, and elsewhere konserve
+refuses the option and the sweep deletes by key. Set `:conditional-delete? true` in
+the spec for a service that honours the header (e.g. Silo, the maintained MinIO fork,
+from its release of 2026-09-16). Check it first, since a wrong `true` means
+unconditional deletes: a `DELETE` with a wrong ETag must answer 412. `false` turns
+the feature off. On Amazon S3 the caller needs `s3:GetObject` besides
+`s3:DeleteObject`.
 
 ### Notes
 
@@ -268,7 +285,8 @@ minted by a backend you control.
 
 Network tests need a reachable S3-compatible bucket. Locally that's the
 docker-compose MinIO (`docker compose up -d`, then create a `konserve-test`
-bucket); the same suites run against MinIO in CI.
+bucket); the same suites run against MinIO in CI. The conditional-delete tests
+need the Silo on port 9002 instead, with the same bucket.
 
 ```bash
 # Node: shared helpers + full async compliance + MinIO integration
@@ -298,7 +316,9 @@ non-atomic batch deletion (konserve 0.9.407+, `konserve.gc/sweep!`). A sweep
 reads one ListObjectsV2 page of at most `:page-size` objects (S3 caps a page at
 1000) at a time instead of listing the whole store, and deletes through
 [DeleteObjects](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html),
-up to 1000 objects a request, instead of one `DELETE` per key.
+up to 1000 objects a request, instead of one `DELETE` per key. Where the store
+offers conditional deletes (see above), the sweep deletes every key that has a
+revision on its own, with a `GET` before the `DELETE`.
 
 Pages follow ListObjectsV2 continuation tokens and enumerate the same objects as
 `k/keys`; a page may be empty and still continue. A listing is not a snapshot.

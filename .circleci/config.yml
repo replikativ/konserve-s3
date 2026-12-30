@@ -18,13 +18,23 @@ jobs:
         environment:
           MINIO_ROOT_USER: minioadmin
           MINIO_ROOT_PASSWORD: minioadmin
+      # evaluates `If-Match` on a DELETE, which MinIO ignores
+      - image: pgsty/silo:RELEASE.2026-12-26T00-00-00Z
+        auth:
+          username: $DOCKER_LOGIN
+          password: $DOCKER_PASSWORD
+        command: server /data --address :9002
+        environment:
+          MINIO_ROOT_USER: minioadmin
+          MINIO_ROOT_PASSWORD: minioadmin
     steps:
       - checkout
       - run:
-          name: Wait for MinIO
+          name: Wait for MinIO and Silo
           command: |
             for i in $(seq 1 30); do
-              curl -sf http://localhost:9000/minio/health/live && break
+              curl -sf http://localhost:9000/minio/health/live &&
+                curl -sf http://localhost:9002/minio/health/live && break
               sleep 1
             done
       - run:
@@ -32,8 +42,10 @@ jobs:
           command: npm ci
       - run:
           # MinIO's `mc` is no longer downloadable (dl.min.io answers 410)
-          name: Create test bucket
-          command: node bin/create-test-bucket.cjs
+          name: Create test buckets
+          command: |
+            node bin/create-test-bucket.cjs
+            S3_ENDPOINT=http://localhost:9002 node bin/create-test-bucket.cjs
       - run:
           name: Compile node-test bundle
           command: npx shadow-cljs compile node-test
@@ -113,17 +125,24 @@ jobs:
           MINIO_ROOT_USER: minioadmin
           MINIO_ROOT_PASSWORD: minioadmin
         command: server /data
+      # evaluates `If-Match` on a DELETE, which MinIO ignores
+      - image: pgsty/silo:RELEASE.2026-12-26T00-00-00Z
+        environment:
+          MINIO_ROOT_USER: minioadmin
+          MINIO_ROOT_PASSWORD: minioadmin
+        command: server /data --address :9002
     steps:
       - checkout
       - run:
-          name: wait for MinIO on :9000
+          name: wait for MinIO on :9000 and Silo on :9002
           command: |
-            for i in $(seq 1 60); do (echo > /dev/tcp/localhost/9000) 2>/dev/null && exit 0; sleep 1; done
-            echo "MinIO did not come up on :9000"; exit 1
+            up() { (echo > /dev/tcp/localhost/$1) 2>/dev/null; }
+            for i in $(seq 1 60); do up 9000 && up 9002 && exit 0; sleep 1; done
+            echo "MinIO or Silo did not come up"; exit 1
       - run:
           name: run tests against MinIO
           command: |
-            clojure -M:test -e "(require '[clojure.test :as t] 'konserve-s3.core-test 'konserve-s3.minio-test 'konserve-s3.batch-gc-test 'konserve-s3.minio-gc-test 'konserve-s3.io-executor-test 'konserve-s3.checksum-test)(let [{:keys [fail error]} (t/run-tests 'konserve-s3.core-test 'konserve-s3.minio-test 'konserve-s3.batch-gc-test 'konserve-s3.minio-gc-test 'konserve-s3.io-executor-test 'konserve-s3.checksum-test)](when (or (pos? fail) (pos? error)) (System/exit 1)))"
+            clojure -M:test -e "(require '[clojure.test :as t] 'konserve-s3.core-test 'konserve-s3.minio-test 'konserve-s3.batch-gc-test 'konserve-s3.minio-gc-test 'konserve-s3.io-executor-test 'konserve-s3.checksum-test 'konserve-s3.conditional-delete-test)(let [{:keys [fail error]} (t/run-tests 'konserve-s3.core-test 'konserve-s3.minio-test 'konserve-s3.batch-gc-test 'konserve-s3.minio-gc-test 'konserve-s3.io-executor-test 'konserve-s3.checksum-test 'konserve-s3.conditional-delete-test)](when (or (pos? fail) (pos? error)) (System/exit 1)))"
 
 workflows:
   build-test-and-deploy:
