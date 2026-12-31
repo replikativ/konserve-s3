@@ -11,7 +11,7 @@ All notable, user-visible changes to konserve-s3 are documented here.
   key with a revision is deleted on its own (a `GET` and a `DELETE`) instead of in a
   batch. Offered on Amazon S3; other services may ignore the header on a `DELETE`
   (MinIO does), so there it needs `:conditional-delete? true` in the spec. Requires
-  konserve `0.9.429`.
+  konserve `0.9.430`.
 - **Secret-wrapped S3 credentials on the JVM and in ClojureScript.**
   `:access-key`, `:secret`, and `:session-token` accept `konserve.secret/secret`,
   `konserve.secret/ref`, and plain strings with Konserve 0.9.417.

@@ -1060,31 +1060,9 @@
 ;; one round trip (GET) per read instead of HEAD + GET.
 (extend-type S3Bucket PReadMissSafe)
 
-;; konserve asks for conditional deletes by the TYPE of the backing, and whether a
-;; DELETE honours `If-Match` depends on the service behind the endpoint. So a bucket
-;; of a service that does has a type of its own: an S3Bucket in everything else.
-(defrecord ConditionalDeleteS3Bucket [client bucket store-id etag-cache])
-
-(defmacro ^:private delegate-to-s3-bucket
-  "Implement `protocols` for ConditionalDeleteS3Bucket with those of S3Bucket."
-  [& protocols]
-  `(extend-type ConditionalDeleteS3Bucket
-     ~@(mapcat (fn [protocol]
-                 (let [{:keys [sigs var]} @(resolve protocol)
-                       protocol-ns (-> var meta :ns ns-name str)]
-                   (cons protocol
-                         (for [{:keys [name arglists]} (vals sigs)
-                               :let [[this & args] (mapv #(gensym (str %)) (first arglists))]]
-                           `(~name [~this ~@args]
-                                   (~(symbol protocol-ns (str name))
-                                    (map->S3Bucket ~this) ~@args))))))
-               protocols)))
-
-(delegate-to-s3-bucket PSelfConditionalWrite PConditionalWrite PBackingStore PReadMissSafe
-                       layout/PBatchDeleteBackingStore layout/PKeyPageBackingStore)
-
-(extend-type ConditionalDeleteS3Bucket
+(extend-type S3Bucket
   layout/PConditionalDeleteBackingStore
+  (-conditional-delete? [this] (true? (:conditional-delete? this)))
   (-delete-blob-if-unchanged [{:keys [client bucket store-id etag-cache]} store-key env]
     (async+sync (:sync? env) io-sync-translation
                 (io-try-
@@ -1119,8 +1097,8 @@
 
 (defn- bucket-backing [s3-spec]
   (let [client (s3-client s3-spec)]
-    ((if (conditional-delete? client s3-spec) ->ConditionalDeleteS3Bucket ->S3Bucket)
-     client (:bucket s3-spec) (str (:id s3-spec)) (atom {}))))
+    (assoc (->S3Bucket client (:bucket s3-spec) (str (:id s3-spec)) (atom {}))
+           :conditional-delete? (conditional-delete? client s3-spec))))
 
 (defn- force-in-place!
   "S3 is in-place only. konserve's rename mode writes to `<store-key>.<uuid>.new`

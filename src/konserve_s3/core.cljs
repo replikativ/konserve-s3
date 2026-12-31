@@ -502,31 +502,29 @@
     (true? declared)
     (amazon-host? (.-hostname (js/URL. (apply str (split-scheme endpoint)))))))
 
-(defn- delete-blob-if-unchanged [{:keys [conn store-id etag-cache]} store-key env]
-  (go-try-
-   (let [key    (->key store-id store-key)
-         etag   @(:fence-cell env)
-         _      (swap! etag-cache dissoc key)
-         _      (when-not etag
-                  (throw (ex-info "Cannot honour :expected-revision: no ETag was read for this key, so the delete cannot be made conditional."
-                                  {:type :konserve/conditional-write-unsupported
-                                   :key  key})))
-         result (<?- (delete-object-conditional conn key etag))]
-     (when-not (= :deleted result)
-       (throw (ex-info "Conditional delete rejected: the stored object is not the one this delete was derived from."
-                       (cond-> {:type     :konserve/revision-mismatch
-                                :key      key
-                                :expected (:expected-revision env)}
-                         (= :absent result) (assoc :actual absent))))))))
+(extend-type S3BackingStore
+  storage-layout/PConditionalDeleteBackingStore
+  (-conditional-delete? [this] (true? (:conditional-delete? this)))
+  (-delete-blob-if-unchanged [{:keys [conn store-id etag-cache]} store-key env]
+    (go-try-
+     (let [key    (->key store-id store-key)
+           etag   @(:fence-cell env)
+           _      (swap! etag-cache dissoc key)
+           _      (when-not etag
+                    (throw (ex-info "Cannot honour :expected-revision: no ETag was read for this key, so the delete cannot be made conditional."
+                                    {:type :konserve/conditional-write-unsupported
+                                     :key  key})))
+           result (<?- (delete-object-conditional conn key etag))]
+       (when-not (= :deleted result)
+         (throw (ex-info "Conditional delete rejected: the stored object is not the one this delete was derived from."
+                         (cond-> {:type     :konserve/revision-mismatch
+                                  :key      key
+                                  :expected (:expected-revision env)}
+                           (= :absent result) (assoc :actual absent)))))))))
 
 (defn- bucket-backing [s3-spec]
-  (let [backing (->S3BackingStore (connect s3-spec) (str (:id s3-spec)) (atom {}))]
-    ;; On this instance only: konserve asks for the capability with `satisfies?`.
-    (when (conditional-delete? s3-spec)
-      (specify! backing
-                storage-layout/PConditionalDeleteBackingStore
-                (-delete-blob-if-unchanged [this store-key env] (delete-blob-if-unchanged this store-key env))))
-    backing))
+  (assoc (->S3BackingStore (connect s3-spec) (str (:id s3-spec)) (atom {}))
+         :conditional-delete? (conditional-delete? s3-spec)))
 
 ;; =============================================================================
 ;; Backend: public API
