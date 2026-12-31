@@ -587,6 +587,34 @@
                                                (.build))]
               (.deleteObject client req))))
 
+(defn delete-conditional
+  "Delete an object only if the stored one is still `if-match-etag`. Returns
+   `:deleted`, `:changed`, or `:absent` when S3 reports the object as gone.
+
+   S3 answers 412 when the ETag differs, 409 when another PUT or DELETE of the
+   object finished meanwhile, and 404 when there is no object. When the SDK retries
+   a request whose answer was lost, the first try may have deleted the object; that
+   answers `:absent` too. A missing BUCKET is also a 404, and stays an error.
+
+   Only for an endpoint that evaluates the header (see `conditional-delete?`): one
+   that does not know it deletes the object whatever its ETag."
+  [^S3Client client ^String bucket ^String key ^String if-match-etag]
+  (timed-io :delete-cond
+            (try
+              (let [^DeleteObjectRequest req (-> (DeleteObjectRequest/builder)
+                                                 (.bucket bucket)
+                                                 (.key key)
+                                                 (.ifMatch if-match-etag)
+                                                 (.build))]
+                (.deleteObject client req)
+                :deleted)
+              (catch S3Exception e
+                (cond
+                  (#{412 409} (.statusCode e)) :changed
+                  (and (= 404 (.statusCode e))
+                       (not= "NoSuchBucket" (some-> (.awsErrorDetails e) (.errorCode)))) :absent
+                  :else (throw e))))))
+
 (defn check-delete-response!
   "Return `resp`, or raise naming the keys it failed to delete.
 
@@ -859,6 +887,8 @@
                      (reset! fetched-object (:data response))
                      (when (:etag response)
                        (reset! etag (:etag response))
+                       ;; For a conditional delete, which has no blob to ask.
+                       (some-> (:fence-cell env) (reset! (:etag response)))
                        ;; Publish the fence token for the write half of THIS
                        ;; operation only — a fenced write, tagged with the
                        ;; revision it fenced on (see -sync). An unfenced read
@@ -1030,6 +1060,68 @@
 ;; one round trip (GET) per read instead of HEAD + GET.
 (extend-type S3Bucket PReadMissSafe)
 
+;; konserve asks for conditional deletes by the TYPE of the backing, and whether a
+;; DELETE honours `If-Match` depends on the service behind the endpoint. So a bucket
+;; of a service that does has a type of its own: an S3Bucket in everything else.
+(defrecord ConditionalDeleteS3Bucket [client bucket store-id etag-cache])
+
+(defmacro ^:private delegate-to-s3-bucket
+  "Implement `protocols` for ConditionalDeleteS3Bucket with those of S3Bucket."
+  [& protocols]
+  `(extend-type ConditionalDeleteS3Bucket
+     ~@(mapcat (fn [protocol]
+                 (let [{:keys [sigs var]} @(resolve protocol)
+                       protocol-ns (-> var meta :ns ns-name str)]
+                   (cons protocol
+                         (for [{:keys [name arglists]} (vals sigs)
+                               :let [[this & args] (mapv #(gensym (str %)) (first arglists))]]
+                           `(~name [~this ~@args]
+                                   (~(symbol protocol-ns (str name))
+                                    (map->S3Bucket ~this) ~@args))))))
+               protocols)))
+
+(delegate-to-s3-bucket PSelfConditionalWrite PConditionalWrite PBackingStore PReadMissSafe
+                       layout/PBatchDeleteBackingStore layout/PKeyPageBackingStore)
+
+(extend-type ConditionalDeleteS3Bucket
+  layout/PConditionalDeleteBackingStore
+  (-delete-blob-if-unchanged [{:keys [client bucket store-id etag-cache]} store-key env]
+    (async+sync (:sync? env) io-sync-translation
+                (io-try-
+                 (let [key (->key store-id store-key)
+                       etag @(:fence-cell env)
+                       _ (when-not etag
+                           (throw (ex-info "Cannot honour :expected-revision: no ETag was read for this key, so the delete cannot be made conditional."
+                                           {:type :konserve/conditional-write-unsupported
+                                            :key  key})))
+                       result (try
+                                (delete-conditional client bucket key etag)
+                                (finally (swap! etag-cache dissoc key)))]
+                   (when-not (= :deleted result)
+                     (throw (ex-info "Conditional delete rejected: the stored object is not the one this delete was derived from."
+                                     (cond-> {:type     :konserve/revision-mismatch
+                                              :key      key
+                                              :expected (:expected-revision env)}
+                                       (= :absent result) (assoc :actual absent))))))))))
+
+(defn- conditional-delete?
+  "Does the service behind `client` evaluate `If-Match` on a DELETE? Amazon S3 does.
+   Others may ignore it and delete whatever is there (MinIO does), so for them
+   the caller has to say so with `:conditional-delete? true` in the spec.
+
+   The endpoint is asked of the client, because the SDK also takes one from its
+   environment (`AWS_ENDPOINT_URL_S3`) and its profile."
+  [^S3Client client s3-spec]
+  (if-some [declared (:conditional-delete? s3-spec)]
+    (true? declared)
+    (let [^java.net.URI endpoint (-> (.serviceClientConfiguration client) (.endpointOverride) (.orElse nil))]
+      (or (nil? endpoint) (storage/amazon-host? (.getHost endpoint))))))
+
+(defn- bucket-backing [s3-spec]
+  (let [client (s3-client s3-spec)]
+    ((if (conditional-delete? client s3-spec) ->ConditionalDeleteS3Bucket ->S3Bucket)
+     client (:bucket s3-spec) (str (:id s3-spec)) (atom {}))))
+
 (defn- force-in-place!
   "S3 is in-place only. konserve's rename mode writes to `<store-key>.<uuid>.new`
    and then \"moves\" it over the target, which on S3 is CopyObject + DeleteObject:
@@ -1056,7 +1148,7 @@
         store-id (str (:id s3-spec))
         ;; The S3Client is shared (client-cache), so building a fresh backing
         ;; here is a cache lookup, not a client construction.
-        backing (S3Bucket. (s3-client s3-spec) (:bucket s3-spec) store-id (atom {}))
+        backing (bucket-backing s3-spec)
         ;; Merge user config with defaults
         user-config (store/wrap-credentials (:config s3-spec))
         default-config {:sync-blob? true
@@ -1102,8 +1194,7 @@
 
 (defn delete-store [s3-spec & {:keys [opts]}]
   (let [complete-opts (merge {:sync? true} opts)
-        store-id (str (:id s3-spec))
-        backing (S3Bucket. (s3-client s3-spec) (:bucket s3-spec) store-id (atom {}))]
+        backing (bucket-backing s3-spec)]
     (-delete-store backing complete-opts)))
 
 (defn list-stores
@@ -1237,7 +1328,7 @@
               (go-try-
                (let [s3-spec (dissoc config :backend)
                      store-id (str id)
-                     backing (S3Bucket. (s3-client s3-spec) bucket store-id (atom {}))
+                     backing (bucket-backing s3-spec)
                      exists (<?- (konserve.impl.storage-layout/-store-exists? backing opts))]
                  (when-not exists
                    (throw (ex-info (str "S3 store does not exist: " bucket "/" store-id)
@@ -1251,7 +1342,7 @@
               (go-try-
                (let [s3-spec (dissoc config :backend)
                      store-id (str id)
-                     backing (S3Bucket. (s3-client s3-spec) bucket store-id (atom {}))
+                     backing (bucket-backing s3-spec)
                      exists (<?- (konserve.impl.storage-layout/-store-exists? backing opts))]
                  (when exists
                    (throw (ex-info (str "S3 store already exists: " bucket "/" store-id)
@@ -1260,12 +1351,11 @@
                    (assoc store :id id))))))
 
 (defmethod store/-store-exists? :s3
-  [{:keys [region bucket id] :as config} opts]
+  [config opts]
   (async+sync (:sync? opts) *default-sync-translation*
               (go-try-
                (let [s3-spec (dissoc config :backend)
-                     store-id (str id)
-                     backing (S3Bucket. (s3-client s3-spec) bucket store-id (atom {}))]
+                     backing (bucket-backing s3-spec)]
                  (<?- (konserve.impl.storage-layout/-store-exists? backing opts))))))
 
 (defmethod store/-delete-store :s3

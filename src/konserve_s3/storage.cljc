@@ -119,3 +119,10 @@
              (or (some #(str/ends-with? store-key %) ksv-suffixes)
                  (str/ends-with? store-key cas-lock-suffix)
                  (= store-key marker-store-key)))))
+
+;; --- endpoints ---------------------------------------------------------------
+
+(defn amazon-host?
+  "Is `host`, without scheme or port, a host of Amazon S3?"
+  [host]
+  (boolean (re-find #"(?i)(^|\.)amazonaws\.com(\.cn)?$" (or host ""))))

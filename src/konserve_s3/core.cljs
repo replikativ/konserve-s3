@@ -20,7 +20,7 @@
             [konserve.encryptor]
             [konserve-s3.storage :refer [->key marker-key marker-suffix
                                          store-prefix store-key
-                                         data-key? store-file?]]
+                                         data-key? store-file? amazon-host?]]
             [superv.async :refer [go-try- <?-] :include-macros true]
             [konserve.utils :refer-macros [with-promise]]
             ["aws4fetch" :refer [AwsClient]]))
@@ -156,6 +156,33 @@
                    (close! out)
                    (put! out (ex-info "S3 delete-object failed"
                                       {:status (.-status resp) :key key})))))
+        (.catch (fn [e]
+                  (put! out (ex-info "S3 delete-object network error"
+                                     {:key key :cause e})))))))
+
+(defn delete-object-conditional
+  "DELETE an object only if the stored one is still `if-match` (an ETag). Yields
+   `:deleted`, `:changed` (412, or 409 when another request got there first),
+   `:absent` when there is no object, or an ex-info on error. aws4fetch repeats a
+   request that failed with a 5xx; when the first try did delete the object the
+   answer is `:absent`.
+
+   Only for an endpoint that evaluates the header (see `conditional-delete?`): one
+   that does not know it deletes the object whatever its ETag."
+  [conn key if-match]
+  (with-promise out
+    (-> (.fetch (:client conn) (object-url conn key)
+                #js {:method "DELETE" :headers #js {"if-match" if-match} :cache "no-store"})
+        (.then (fn [resp]
+                 (let [status (.-status resp)
+                       error  #(ex-info "S3 delete-object failed" {:status status :key key})]
+                   (cond
+                     (.-ok resp) (put! out :deleted)
+                     (or (== 412 status) (== 409 status)) (put! out :changed)
+                     ;; A missing bucket is a 404 too, and stays an error.
+                     (== 404 status) (.then (.text resp)
+                                            #(put! out (if (.includes % "NoSuchBucket") (error) :absent)))
+                     :else (put! out (error))))))
         (.catch (fn [e]
                   (put! out (ex-info "S3 delete-object network error"
                                      {:key key :cause e})))))))
@@ -362,6 +389,8 @@
                    ;; absent key -> not-found, driving the PReadMissSafe read-first path
                    (nil? res) (put! out (store-key-not-found-ex key))
                    :else (do (reset! fetched (:data res))
+                             ;; For a conditional delete, which has no blob to ask.
+                             (some-> (:fence-cell env) (reset! (:etag res)))
                              ;; Stash the ETag for the write half of THIS operation
                              ;; only — a fenced write, tagged with the revision it
                              ;; fenced on (see -sync). An unfenced read publishes
@@ -464,6 +493,41 @@
 ;; the -blob-exists? HEAD probe before reads/non-overwrite writes. Mirrors core.clj.
 (extend-type S3BackingStore PReadMissSafe)
 
+(defn- conditional-delete?
+  "Does the endpoint evaluate `If-Match` on a DELETE? Amazon S3 does. Others may
+   ignore it and delete whatever is there (MinIO does), so for them the caller
+   has to say so with `:conditional-delete? true` in the spec."
+  [{:keys [endpoint] :as s3-spec}]
+  (if-some [declared (:conditional-delete? s3-spec)]
+    (true? declared)
+    (amazon-host? (.-hostname (js/URL. (apply str (split-scheme endpoint)))))))
+
+(defn- delete-blob-if-unchanged [{:keys [conn store-id etag-cache]} store-key env]
+  (go-try-
+   (let [key    (->key store-id store-key)
+         etag   @(:fence-cell env)
+         _      (swap! etag-cache dissoc key)
+         _      (when-not etag
+                  (throw (ex-info "Cannot honour :expected-revision: no ETag was read for this key, so the delete cannot be made conditional."
+                                  {:type :konserve/conditional-write-unsupported
+                                   :key  key})))
+         result (<?- (delete-object-conditional conn key etag))]
+     (when-not (= :deleted result)
+       (throw (ex-info "Conditional delete rejected: the stored object is not the one this delete was derived from."
+                       (cond-> {:type     :konserve/revision-mismatch
+                                :key      key
+                                :expected (:expected-revision env)}
+                         (= :absent result) (assoc :actual absent))))))))
+
+(defn- bucket-backing [s3-spec]
+  (let [backing (->S3BackingStore (connect s3-spec) (str (:id s3-spec)) (atom {}))]
+    ;; On this instance only: konserve asks for the capability with `satisfies?`.
+    (when (conditional-delete? s3-spec)
+      (specify! backing
+                storage-layout/PConditionalDeleteBackingStore
+                (-delete-blob-if-unchanged [this store-key env] (delete-blob-if-unchanged this store-key env))))
+    backing))
+
 ;; =============================================================================
 ;; Backend: public API
 ;; =============================================================================
@@ -503,12 +567,13 @@
      :region      (optional, default \"auto\"; use the real region for Amazon S3)
      :path-style? (optional, default true)
      :session-token (optional)
+     :conditional-delete? (optional) whether the service honours If-Match on a
+                  DELETE; assumed for Amazon S3 hosts only
      :config      (optional) konserve store config overrides
 
    Returns a channel yielding the store. Release is a no-op (stateless fetch)."
   [s3-spec & {:keys [opts]}]
-  (connect-backing (->S3BackingStore (connect s3-spec) (str (:id s3-spec)) (atom {}))
-                   s3-spec opts))
+  (connect-backing (bucket-backing s3-spec) s3-spec opts))
 
 (defn delete-s3-store
   "Delete all konserve objects for a store (and its registry entry). Does not
@@ -544,7 +609,7 @@
   (assert (false? (:sync? opts)) "S3 store connections must be async (set :sync? to false)")
   (go-try-
    (let [store-id (str id)
-         backing  (->S3BackingStore (connect config) store-id (atom {}))
+         backing  (bucket-backing config)
          exists   (<?- (storage-layout/-store-exists? backing opts))]
      (when-not exists
        (throw (ex-info (str "S3 store does not exist: " bucket "/" store-id)
@@ -556,7 +621,7 @@
   (assert (false? (:sync? opts)) "S3 store creation must be async (set :sync? to false)")
   (go-try-
    (let [store-id (str id)
-         backing  (->S3BackingStore (connect config) store-id (atom {}))
+         backing  (bucket-backing config)
          exists   (<?- (storage-layout/-store-exists? backing opts))]
      (when exists
        (throw (ex-info (str "S3 store already exists: " bucket "/" store-id)

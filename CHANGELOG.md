@@ -5,6 +5,13 @@ All notable, user-visible changes to konserve-s3 are documented here.
 ## Unreleased
 
 ### Added
+- **Conditional deletes (`k/dissoc` with `:expected-revision`), JVM and
+  ClojureScript.** The delete carries `If-Match` with the object's ETag.
+  `konserve.gc/sweep!` uses it: a key rewritten after it was listed is kept, and each
+  key with a revision is deleted on its own (a `GET` and a `DELETE`) instead of in a
+  batch. Offered on Amazon S3; other services may ignore the header on a `DELETE`
+  (MinIO does), so there it needs `:conditional-delete? true` in the spec. Requires
+  konserve `0.9.429`.
 - **Secret-wrapped S3 credentials on the JVM and in ClojureScript.**
   `:access-key`, `:secret`, and `:session-token` accept `konserve.secret/secret`,
   `konserve.secret/ref`, and plain strings with Konserve 0.9.417.
