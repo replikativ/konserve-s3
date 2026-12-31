@@ -88,7 +88,7 @@
   (let [claims? (fn [spec]
                   (let [spec (merge {:region "us-east-1" :bucket "b" :id (random-uuid)
                                      :access-key "a" :secret "s"} spec)]
-                    (satisfies? layout/PConditionalDeleteBackingStore (#'s3/bucket-backing spec))))
+                    (layout/-conditional-delete? (#'s3/bucket-backing spec))))
         endpoint (fn [host] {:endpoint-override {:protocol :https :hostname host}})]
     (is (claims? {}) "Amazon S3")
     (is (claims? (endpoint "s3.eu-west-1.amazonaws.com")))
